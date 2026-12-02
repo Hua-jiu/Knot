@@ -1,10 +1,9 @@
 import clsx from "clsx";
-import { KeyRound, Server, Settings } from "lucide-react";
+import { KeyRound, Server } from "lucide-react";
 import type { ReactNode } from "react";
 import { useApp } from "../store";
 import { HostsPage } from "./HostsPage";
 import { KeychainPage } from "./KeychainPage";
-import { SettingsPage } from "./SettingsPage";
 
 export function VaultView() {
   const section = useApp((s) => s.section);
@@ -23,12 +22,8 @@ export function VaultView() {
           active={section === "keychain"}
           onClick={() => setSection("keychain")}
         />
-        <div className="flex-1" />
-        <NavItem icon={<Settings size={17} />} label="Settings" count={0} active={section === "settings"} onClick={() => setSection("settings")} />
       </nav>
-      <main className="min-w-0 flex-1">
-        {section === "hosts" ? <HostsPage /> : section === "keychain" ? <KeychainPage /> : <SettingsPage />}
-      </main>
+      <main className="min-w-0 flex-1">{section === "hosts" ? <HostsPage /> : <KeychainPage />}</main>
     </div>
   );
 }
