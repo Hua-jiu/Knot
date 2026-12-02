@@ -113,6 +113,9 @@ async fn pump(
                 Some(ShellInput::Data(bytes)) => {
                     let _ = write_tx.send(bytes);
                 }
+                Some(ShellInput::Enter) => {
+                    let _ = write_tx.send(vec![b'\r']);
+                }
                 Some(ShellInput::Resize { cols, rows }) => {
                     let _ = master.resize(size(cols, rows));
                 }

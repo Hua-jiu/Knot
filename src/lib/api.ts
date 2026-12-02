@@ -12,6 +12,10 @@ import type {
   TransferEvent,
 } from "./types";
 
+export type TermEvent =
+  | { type: "exit"; code: number | null }
+  | { type: "sudoPrompt"; prompt: string | null };
+
 export function toApiError(e: unknown): ApiError {
   if (e && typeof e === "object" && "code" in e && "message" in e) return e as ApiError;
   return { code: "unknown", message: String(e) };
@@ -51,9 +55,10 @@ export const api = {
     cols: number,
     rows: number,
     onData: Channel<ArrayBuffer | number[]>,
-    onEvent: Channel<{ type: "exit"; code: number | null }>,
+    onEvent: Channel<TermEvent>,
   ) => call<string>("term_open", { target, cols, rows, onData, onEvent }),
-  termWrite: (id: string, data: string) => call<void>("term_write", { id, data }),
+  termWrite: (id: string, data: string, enterPressed: boolean) =>
+    call<void>("term_write", { id, data, enterPressed }),
   termResize: (id: string, cols: number, rows: number) => call<void>("term_resize", { id, cols, rows }),
   termClose: (id: string) => call<void>("term_close", { id }),
 

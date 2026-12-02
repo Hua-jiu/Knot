@@ -4,12 +4,12 @@ import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Terminal, type ITerminalOptions } from "@xterm/xterm";
+import { Terminal, type IDecoration, type ITerminalOptions } from "@xterm/xterm";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { AlertTriangle, ChevronDown, ChevronUp, RotateCw, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, IconButton, Spinner } from "../components/ui";
-import { api, toApiError, toBytes } from "../lib/api";
+import { api, toApiError, toBytes, type TermEvent } from "../lib/api";
 import { withPasswordRetry } from "../lib/connect";
 import { isMac } from "../lib/format";
 import { terminalFontStack, terminalTheme, useSettings, type Settings } from "../lib/settings";
@@ -29,6 +29,19 @@ function xtermOptions(t: Settings["terminal"], mode: "light" | "dark"): ITermina
     scrollback: t.scrollback,
     macOptionIsMeta: t.optionAsMeta,
   };
+}
+
+function isSudoPromptVisible(term: Terminal, prompt: string | null): boolean {
+  if (prompt === null) return false;
+  const buffer = term.buffer.active;
+  let row = buffer.baseY + buffer.cursorY;
+  let line = buffer.getLine(row);
+  let text = line?.translateToString(false, 0, buffer.cursorX) ?? "";
+  while (line?.isWrapped && row > 0) {
+    line = buffer.getLine(--row);
+    text = (line?.translateToString() ?? "") + text;
+  }
+  return text.trimEnd() === prompt;
 }
 
 type Status = { kind: "connecting" } | { kind: "connected" } | { kind: "error"; message: string } | { kind: "exited"; code: number | null };
@@ -51,6 +64,8 @@ export function TerminalView({
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
   const sessionRef = useRef<string | null>(null);
+  const sudoPromptRef = useRef<string | null>(null);
+  const sudoHintRef = useRef<{ decoration: IDecoration; column: number; cols: number } | null>(null);
   const [status, setStatus] = useState<Status>({ kind: "connecting" });
   const [attempt, setAttempt] = useState(0);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -62,6 +77,48 @@ export function TerminalView({
   const mode = useSettings((s) => s.mode);
   const copyOnSelect = useRef(termSettings.copyOnSelect);
   copyOnSelect.current = termSettings.copyOnSelect;
+
+  const updateSudoHint = useCallback(() => {
+    const term = termRef.current;
+    const previous = sudoHintRef.current;
+    if (!term || !sessionRef.current || !isSudoPromptVisible(term, sudoPromptRef.current)) {
+      previous?.decoration.marker.dispose();
+      sudoHintRef.current = null;
+      return;
+    }
+
+    const buffer = term.buffer.active;
+    const column = buffer.cursorX;
+    const cols = term.cols;
+    if (previous && !previous.decoration.isDisposed && previous.column === column &&
+      previous.cols === cols && previous.decoration.marker.line === buffer.baseY + buffer.cursorY) return;
+
+    previous?.decoration.marker.dispose();
+    sudoHintRef.current = null;
+    const marker = term.registerMarker();
+    const decoration = term.registerDecoration({ marker, width: cols, layer: "top" });
+    if (!decoration) {
+      marker.dispose();
+      return;
+    }
+    sudoHintRef.current = { decoration, column, cols };
+
+    const hint = document.createElement("span");
+    hint.setAttribute("role", "status");
+    hint.className = "absolute w-max max-w-full truncate rounded bg-popover px-1.5 text-[13px] text-muted";
+    hint.textContent = "按 Enter 使用已保存的 sudo 密码";
+    decoration.onRender((row) => {
+      if (!hint.parentElement) {
+        row.style.pointerEvents = "none";
+        row.appendChild(hint);
+      }
+      const inlineLeft = Math.ceil((column + 1) * row.clientWidth / cols);
+      const fitsInline = inlineLeft + hint.offsetWidth <= row.clientWidth;
+      const viewportRow = marker.line - term.buffer.active.viewportY;
+      hint.style.left = fitsInline ? `${inlineLeft}px` : "0";
+      hint.style.top = fitsInline ? "0" : viewportRow + 1 < term.rows ? "100%" : "-100%";
+    });
+  }, []);
 
   // Create the xterm instance once per tab.
   useEffect(() => {
@@ -109,8 +166,29 @@ export function TerminalView({
       if (copyOnSelect.current && sel) void navigator.clipboard.writeText(sel).catch(() => {});
     });
     term.onTitleChange((t) => onTitleRef.current?.(t));
-    term.onData((d) => sessionRef.current && void api.termWrite(sessionRef.current, d).catch(() => {}));
-    term.onResize(({ cols, rows }) => sessionRef.current && void api.termResize(sessionRef.current, cols, rows).catch(() => {}));
+    term.onWriteParsed(updateSudoHint);
+    let enterPressed = false;
+    let pendingWrite = Promise.resolve();
+    term.onKey(({ key, domEvent }) => {
+      enterPressed = key === "\r" &&
+        domEvent.key === "Enter" && domEvent.isTrusted &&
+        !domEvent.repeat && !domEvent.isComposing &&
+        !domEvent.altKey && !domEvent.ctrlKey && !domEvent.metaKey && !domEvent.shiftKey &&
+        isSudoPromptVisible(term, sudoPromptRef.current);
+    });
+    term.onData((data) => {
+      const submitSavedPassword = enterPressed;
+      enterPressed = false;
+      const id = sessionRef.current;
+      if (id) {
+        // Preserve the order of manual input and Enter across asynchronous IPC calls.
+        pendingWrite = pendingWrite.then(() => api.termWrite(id, data, submitSavedPassword)).catch(() => {});
+      }
+    });
+    term.onResize(({ cols, rows }) => {
+      updateSudoHint();
+      if (sessionRef.current) void api.termResize(sessionRef.current, cols, rows).catch(() => {});
+    });
 
     termRef.current = term;
     fitRef.current = fit;
@@ -132,6 +210,7 @@ export function TerminalView({
       ro.disconnect();
       if (sessionRef.current) void api.termClose(sessionRef.current);
       sessionRef.current = null;
+      updateSudoHint();
       term.dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -142,11 +221,23 @@ export function TerminalView({
     const term = termRef.current!;
     let cancelled = false;
     setStatus({ kind: "connecting" });
+    sudoPromptRef.current = null;
+    updateSudoHint();
 
     const onData = new Channel<ArrayBuffer | number[]>();
-    onData.onmessage = (m) => term.write(toBytes(m));
-    const onEvent = new Channel<{ type: "exit"; code: number | null }>();
+    onData.onmessage = (m) => {
+      if (!cancelled) term.write(toBytes(m));
+    };
+    const onEvent = new Channel<TermEvent>();
     onEvent.onmessage = (ev) => {
+      if (cancelled) return;
+      if (ev.type === "sudoPrompt") {
+        sudoPromptRef.current = ev.prompt;
+        updateSudoHint();
+        return;
+      }
+      sudoPromptRef.current = null;
+      updateSudoHint();
       sessionRef.current = null;
       const what = target.kind === "local" ? "Process exited" : "Connection closed";
       term.write(`\r\n\x1b[90m[${what}${ev.code != null ? ` · exit ${ev.code}` : ""}]\x1b[0m\r\n`);
@@ -161,6 +252,7 @@ export function TerminalView({
           return;
         }
         sessionRef.current = id;
+        updateSudoHint();
         setStatus({ kind: "connected" });
         // Size may have changed while connecting.
         void api.termResize(id, term.cols, term.rows);

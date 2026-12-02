@@ -246,8 +246,68 @@ fn read_key_file(path: &Path) -> Option<PrivateKey> {
 #[derive(Debug)]
 pub enum ShellInput {
     Data(Vec<u8>),
+    Enter,
     Resize { cols: u32, rows: u32 },
     Close,
+}
+
+/// Tracks the standard sudo prompt on an SSH terminal with a saved host password.
+pub struct SudoPassword {
+    prompts: [String; 3],
+    matched: [Option<usize>; 3],
+    password: String,
+}
+
+impl SudoPassword {
+    pub fn new(username: &str, password: String) -> Option<Self> {
+        if username.is_empty() || password.is_empty() || password.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Self {
+            prompts: [
+                format!("[sudo] password for {username}:"),
+                format!("[sudo] {username} 的密码："),
+                format!("[sudo] {username} 的密码:"),
+            ],
+            matched: [Some(0); 3],
+            password,
+        })
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if matches!(byte, b'\r' | b'\n') {
+                self.matched.fill(Some(0));
+                continue;
+            }
+            for (prompt, matched) in self.prompts.iter().zip(&mut self.matched) {
+                let Some(n) = *matched else { continue };
+                *matched = match prompt.as_bytes().get(n) {
+                    Some(&expected) if expected == byte => Some(n + 1),
+                    None if byte == b' ' => Some(n),
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    fn ready(&self) -> Option<usize> {
+        self.prompts.iter().zip(&self.matched).position(|(prompt, matched)| {
+            *matched == Some(prompt.len())
+        })
+    }
+
+    fn input(&mut self, enter: bool) -> Option<Vec<u8>> {
+        // Any input consumes the prompt, including the first byte of a manually typed password.
+        let ready = self.ready().is_some();
+        self.matched.fill(None);
+        if !enter || !ready {
+            return None;
+        }
+        let mut response = self.password.as_bytes().to_vec();
+        response.push(b'\r');
+        Some(response)
+    }
 }
 
 impl Connection {
@@ -295,22 +355,51 @@ impl Connection {
 /// Pump a shell until it exits or `Close` is received. Returns the exit status if the server sent one.
 pub async fn run_shell(
     channel: Channel<Msg>,
+    input: mpsc::Receiver<ShellInput>,
+    on_output: impl FnMut(Vec<u8>),
+) -> Option<u32> {
+    run_shell_with_sudo(channel, input, None, on_output, |_| {}).await
+}
+
+pub async fn run_shell_with_sudo(
+    channel: Channel<Msg>,
     mut input: mpsc::Receiver<ShellInput>,
+    mut sudo: Option<SudoPassword>,
     mut on_output: impl FnMut(Vec<u8>),
+    mut on_sudo_prompt: impl FnMut(Option<&str>),
 ) -> Option<u32> {
     let (mut rd, wr) = channel.split();
     let mut exit = None;
     loop {
         tokio::select! {
             msg = rd.wait() => match msg {
-                Some(ChannelMsg::Data { data }) => on_output(data.to_vec()),
-                Some(ChannelMsg::ExtendedData { data, .. }) => on_output(data.to_vec()),
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    on_output(data.to_vec());
+                    if let Some(sudo) = &mut sudo {
+                        let previous = sudo.ready();
+                        sudo.observe(&data);
+                        let current = sudo.ready();
+                        if current != previous {
+                            on_sudo_prompt(current.map(|index| sudo.prompts[index].as_str()));
+                        }
+                    }
+                }
                 Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(exit_status),
                 Some(ChannelMsg::Close) | None => break,
                 Some(_) => {}
             },
             cmd = input.recv() => match cmd {
-                Some(ShellInput::Data(bytes)) => {
+                Some(cmd @ (ShellInput::Data(_) | ShellInput::Enter)) => {
+                    let response = sudo.as_mut().and_then(|sudo| {
+                        if sudo.ready().is_some() {
+                            on_sudo_prompt(None);
+                        }
+                        sudo.input(matches!(cmd, ShellInput::Enter))
+                    });
+                    let bytes = match cmd {
+                        ShellInput::Data(bytes) => bytes,
+                        _ => response.unwrap_or_else(|| vec![b'\r']),
+                    };
                     if wr.data_bytes(bytes).await.is_err() { break; }
                 }
                 Some(ShellInput::Resize { cols, rows }) => {
@@ -324,4 +413,55 @@ pub async fn run_shell(
         }
     }
     exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SudoPassword;
+
+    #[test]
+    fn submits_only_once_for_an_unanswered_sudo_prompt() {
+        let mut sudo = SudoPassword::new("alice", "example".into()).unwrap();
+        sudo.observe(b"sudo whoami\r\n[su");
+        sudo.observe(b"do] password for alice: ");
+        assert_eq!(sudo.input(true).as_deref(), Some(b"example\r".as_slice()));
+        assert_eq!(sudo.input(true), None);
+
+        sudo.observe(b"\r\n[sudo] password for alice: ");
+        assert_eq!(sudo.input(false), None);
+        assert_eq!(sudo.input(true), None);
+    }
+
+    #[test]
+    fn ignores_other_accounts_and_completed_lines() {
+        let mut sudo = SudoPassword::new("alice", "example".into()).unwrap();
+        for output in [
+            "\r\nPassword: ",
+            "\r\n[sudo] password for root: ",
+            "\r\n[sudo] root 的密码： ",
+            "\r\ncommand output: [sudo] password for alice: ",
+            "\r\n[sudo] password for alice: \r\n",
+        ] {
+            sudo.observe(output.as_bytes());
+            assert_eq!(sudo.input(true), None);
+        }
+    }
+
+    #[test]
+    fn accepts_the_chinese_prompt_split_across_utf8_bytes() {
+        let mut sudo = SudoPassword::new("kemove", "example".into()).unwrap();
+        for colon in ['：', ':'] {
+            let prompt = format!("[sudo] kemove 的密码{colon}");
+            sudo.observe("\r\n对不起，请重试。\r\n".as_bytes());
+            let (last, first) = prompt.as_bytes().split_last().unwrap();
+            for byte in first {
+                sudo.observe(std::slice::from_ref(byte));
+                assert_eq!(sudo.ready(), None);
+            }
+            sudo.observe(&[*last, b' ']);
+            assert_eq!(sudo.ready().map(|index| sudo.prompts[index].as_str()), Some(prompt.as_str()));
+            assert_eq!(sudo.input(true).as_deref(), Some(b"example\r".as_slice()));
+            assert_eq!(sudo.ready(), None);
+        }
+    }
 }

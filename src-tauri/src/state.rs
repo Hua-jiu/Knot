@@ -88,11 +88,13 @@ pub fn hostkey_prompt(app: AppHandle) -> HostKeyPrompt {
 }
 
 /// Connect, then (for saved hosts) record the connection and detect the remote OS in the background.
-pub async fn open_connection(app: &AppHandle, target: &Target) -> Result<Arc<Connection>> {
-    let state = app.state::<AppState>();
-    let params = target.params(&state.vault)?;
-    let conn = Arc::new(knot_core::ssh::connect(&params, hostkey_prompt(app.clone())).await?);
-    if let Some(host_id) = target.host_id() {
+pub async fn open_connection(
+    app: &AppHandle,
+    params: &ConnectParams,
+    host_id: Option<&str>,
+) -> Result<Arc<Connection>> {
+    let conn = Arc::new(knot_core::ssh::connect(params, hostkey_prompt(app.clone())).await?);
+    if let Some(host_id) = host_id {
         let (app, conn, host_id) = (app.clone(), conn.clone(), host_id.to_string());
         tauri::async_runtime::spawn(async move {
             let os = conn

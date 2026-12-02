@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use knot_core::fs::{copy_into, FileEntry, Fs, Listing, Progress};
 use knot_core::pty::LocalShell;
-use knot_core::ssh::{run_shell, ShellInput};
+use knot_core::ssh::{run_shell_with_sudo, ShellInput, SudoPassword};
 use knot_core::vault::{Host, HostInput, KeyEntry, KeyImport};
 use knot_core::{sshconfig, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -111,6 +111,7 @@ pub fn hostkey_respond(state: State<'_, AppState>, request_id: String, accept: b
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum TermEvent {
     Exit { code: Option<u32> },
+    SudoPrompt { prompt: Option<String> },
 }
 
 /// Terminal output goes through a binary `Channel` (not the event system) so
@@ -149,15 +150,30 @@ pub async fn term_open(
         return Ok(id);
     }
 
-    let conn = open_connection(&app, &target).await?;
+    let params = target.params(&app.state::<AppState>().vault)?;
+    let conn = open_connection(&app, &params, target.host_id()).await?;
+    let sudo = match target {
+        Target::Saved { password: None, .. } => params
+            .password
+            .and_then(|password| SudoPassword::new(&params.username, password)),
+        _ => None,
+    };
     let channel = conn.open_shell(cols.max(1), rows.max(1)).await?;
     app.state::<AppState>().terms.lock().unwrap().insert(id.clone(), tx);
 
     let tid = id.clone();
     tauri::async_runtime::spawn(async move {
-        let code = run_shell(channel, rx, |bytes| {
-            let _ = on_data.send(InvokeResponseBody::Raw(bytes));
-        })
+        let code = run_shell_with_sudo(
+            channel,
+            rx,
+            sudo,
+            |bytes| {
+                let _ = on_data.send(InvokeResponseBody::Raw(bytes));
+            },
+            |prompt| {
+                let _ = on_event.send(TermEvent::SudoPrompt { prompt: prompt.map(str::to_owned) });
+            },
+        )
         .await;
         conn.disconnect().await;
         app.state::<AppState>().terms.lock().unwrap().remove(&tid);
@@ -175,8 +191,18 @@ async fn term_send(state: &AppState, id: &str, input: ShellInput) -> Result<()> 
 }
 
 #[tauri::command]
-pub async fn term_write(state: State<'_, AppState>, id: String, data: String) -> Result<()> {
-    term_send(&state, &id, ShellInput::Data(data.into_bytes())).await
+pub async fn term_write(
+    state: State<'_, AppState>,
+    id: String,
+    data: String,
+    enter_pressed: Option<bool>,
+) -> Result<()> {
+    let input = if enter_pressed == Some(true) && data == "\r" {
+        ShellInput::Enter
+    } else {
+        ShellInput::Data(data.into_bytes())
+    };
+    term_send(&state, &id, input).await
 }
 
 #[tauri::command]
@@ -202,7 +228,8 @@ pub struct SftpOpened {
 
 #[tauri::command]
 pub async fn sftp_open(app: AppHandle, target: Target) -> Result<SftpOpened> {
-    let conn = open_connection(&app, &target).await?;
+    let params = target.params(&app.state::<AppState>().vault)?;
+    let conn = open_connection(&app, &params, target.host_id()).await?;
     let fs = Fs::Remote(Arc::new(conn.open_sftp().await?));
     let home = fs.home().await.unwrap_or_else(|_| "/".into());
     let session_id = new_id();
